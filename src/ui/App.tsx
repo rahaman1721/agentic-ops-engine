@@ -1,9 +1,12 @@
-import React, { useState } from 'react';
-import { Activity, CheckCircle2, Play, ShieldAlert, Wrench } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { Activity, CheckCircle2, Download, Play, ShieldAlert, Wrench } from 'lucide-react';
 import { createDefaultOpsRegistry, executeOpsWorkflow } from '../core/plannerEngine.ts';
 import { runEvalSuite } from '../core/evalHarness.ts';
 import { analyzeRunTrace } from '../core/replayEngine.ts';
 import { IdempotencyLedger } from '../core/idempotencyLedger.ts';
+import { TenantBudgetGuard } from '../core/budgetGuard.ts';
+import { SlidingWindowRateLimiter } from '../core/rateLimiter.ts';
+import { exportRunAsMarkdownReport } from '../core/auditExporter.ts';
 import type { AgentRole, EvalResult, WorkflowRun } from '../core/types.ts';
 
 const PRESET_GOALS = [
@@ -19,9 +22,30 @@ export function App() {
   const [activeRun, setActiveRun] = useState<WorkflowRun | null>(null);
   const [evalSummary, setEvalSummary] = useState<{ passed: number; total: number; results: EvalResult[] } | null>(null);
   const [ledger] = useState(() => new IdempotencyLedger());
+  const [rateLimiter] = useState(() => new SlidingWindowRateLimiter(20, 60_000));
+  const [budgetGuard] = useState(() => {
+    const guard = new TenantBudgetGuard();
+    guard.configureTenant('console-demo', 50_000, 10);
+    return guard;
+  });
+  const [rateNotice, setRateNotice] = useState<string | null>(null);
+  const [budgetRemaining, setBudgetRemaining] = useState<number>(50_000);
+  const [auditMarkdown, setAuditMarkdown] = useState<string | null>(null);
   const registry = createDefaultOpsRegistry();
 
   const handleRun = async (approvedStepIds: string[] = []) => {
+    const rate = rateLimiter.consume(`console-${role}`);
+    if (!rate.allowed) {
+      setRateNotice(`Rate limit reached. Retry in ${Math.ceil(rate.resetInMs / 1000)}s.`);
+      return;
+    }
+    const proposedSpend = goal.includes('12400') ? 12400 : 1200;
+    const budgetCheck = budgetGuard.checkSpend('console-demo', proposedSpend, 1);
+    if (!budgetCheck.allowed) {
+      setRateNotice(budgetCheck.reason);
+      return;
+    }
+    setRateNotice(null);
     const runId = activeRun && approvedStepIds.length > 0 ? activeRun.runId : `run-${Date.now().toString(36)}`;
     const result = await executeOpsWorkflow({
       runId,
@@ -32,6 +56,11 @@ export function App() {
       registry,
       ledger,
     });
+    if (result.status === 'completed') {
+      budgetGuard.recordSpend('console-demo', proposedSpend);
+      setBudgetRemaining((prev) => Math.max(0, Number((prev - proposedSpend).toFixed(2))));
+    }
+    setAuditMarkdown(null);
     setActiveRun(result);
   };
 
@@ -40,7 +69,7 @@ export function App() {
     setEvalSummary(report);
   };
 
-  const traceMetrics = activeRun ? analyzeRunTrace(activeRun) : null;
+  const traceMetrics = useMemo(() => (activeRun ? analyzeRunTrace(activeRun) : null), [activeRun]);
 
   return (
     <div className="shell">
@@ -80,9 +109,15 @@ export function App() {
             ))}
           </div>
 
-          <button type="button" className="btn" onClick={() => handleRun([])}>
-            Execute Durable Workflow
-          </button>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}>
+            <button type="button" className="btn" onClick={() => handleRun([])}>
+              Execute Durable Workflow
+            </button>
+            <span className="pill">Budget Left: ₹{budgetRemaining.toLocaleString('en-IN')}</span>
+          </div>
+          {rateNotice && (
+            <div style={{ color: 'var(--danger)', fontSize: 12.5, marginTop: 8, fontWeight: 600 }}>{rateNotice}</div>
+          )}
         </section>
 
         <section className="card">
@@ -113,10 +148,23 @@ export function App() {
           </div>
 
           {traceMetrics && (
-            <div style={{ fontSize: 12.5, color: 'var(--muted)', marginTop: 6 }}>
-              Steps: {traceMetrics.totalSteps} · Executed: {traceMetrics.executedCount} · Idempotent Hits:{' '}
-              {traceMetrics.cachedIdempotentCount} · Hash: <code>{traceMetrics.integrityHash}</code>
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginTop: 6 }}>
+              <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+                Steps: {traceMetrics.totalSteps} · Executed: {traceMetrics.executedCount} · Idempotent Hits:{' '}
+                {traceMetrics.cachedIdempotentCount} · Hash: <code>{traceMetrics.integrityHash}</code>
+              </div>
+              <button
+                type="button"
+                className="btn btn-outline"
+                onClick={() => setAuditMarkdown(exportRunAsMarkdownReport(activeRun))}
+              >
+                <Download size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+                Export Audit Report
+              </button>
             </div>
+          )}
+          {auditMarkdown && (
+            <pre style={{ marginTop: 10, borderColor: 'var(--accent)' }}>{auditMarkdown}</pre>
           )}
 
           {activeRun.status === 'awaiting_human_approval' && activeRun.pendingApprovalStepId && (
