@@ -7,6 +7,12 @@ import { IdempotencyLedger } from '../core/idempotencyLedger.ts';
 import { TenantBudgetGuard } from '../core/budgetGuard.ts';
 import { SlidingWindowRateLimiter } from '../core/rateLimiter.ts';
 import { exportRunAsMarkdownReport } from '../core/auditExporter.ts';
+import { ToolCircuitBreaker } from '../core/circuitBreaker.ts';
+import { DeadLetterQueue } from '../core/dlqQueue.ts';
+import { evaluateStepLatencySla } from '../core/slaLatencyMonitor.ts';
+import { TenantQuotaStore } from '../core/tenantQuotaStore.ts';
+import { ResilienceMetricsBar } from '../components/ResilienceMetricsBar.tsx';
+import { DeadLetterQueuePanel } from '../components/DeadLetterQueuePanel.tsx';
 import type { AgentRole, EvalResult, WorkflowRun } from '../core/types.ts';
 
 const PRESET_GOALS = [
@@ -31,6 +37,12 @@ export function App() {
   const [rateNotice, setRateNotice] = useState<string | null>(null);
   const [budgetRemaining, setBudgetRemaining] = useState<number>(50_000);
   const [auditMarkdown, setAuditMarkdown] = useState<string | null>(null);
+  const [circuitBreaker] = useState(() => new ToolCircuitBreaker(3, 30_000));
+  const [dlq] = useState(() => new DeadLetterQueue(50));
+  const [quotaStore] = useState(() => new TenantQuotaStore(50));
+  const [runHistory, setRunHistory] = useState<WorkflowRun[]>([]);
+  const [quotaRemaining, setQuotaRemaining] = useState<number>(50);
+  const [dlqVersion, setDlqVersion] = useState<number>(0);
   const registry = createDefaultOpsRegistry();
 
   const handleRun = async (approvedStepIds: string[] = []) => {
@@ -39,6 +51,12 @@ export function App() {
       setRateNotice(`Rate limit reached. Retry in ${Math.ceil(rate.resetInMs / 1000)}s.`);
       return;
     }
+    const quota = quotaStore.consumeRunQuota('console-demo');
+    if (!quota.allowed) {
+      setRateNotice('Daily tenant workflow quota exhausted.');
+      return;
+    }
+    setQuotaRemaining(quota.remaining);
     const proposedSpend = goal.includes('12400') ? 12400 : 1200;
     const budgetCheck = budgetGuard.checkSpend('console-demo', proposedSpend, 1);
     if (!budgetCheck.allowed) {
@@ -56,6 +74,14 @@ export function App() {
       registry,
       ledger,
     });
+    for (const s of result.steps) {
+      if (s.status === 'executed') circuitBreaker.recordSuccess(s.toolName);
+      else if (s.status === 'failed') circuitBreaker.recordFailure(s.toolName);
+    }
+    if (dlq.enqueueIfUnsuccessful(result)) {
+      setDlqVersion((v) => v + 1);
+    }
+    setRunHistory((prev) => [result, ...prev.slice(0, 19)]);
     if (result.status === 'completed') {
       budgetGuard.recordSpend('console-demo', proposedSpend);
       setBudgetRemaining((prev) => Math.max(0, Number((prev - proposedSpend).toFixed(2))));
@@ -70,6 +96,8 @@ export function App() {
   };
 
   const traceMetrics = useMemo(() => (activeRun ? analyzeRunTrace(activeRun) : null), [activeRun]);
+  const latencySummary = useMemo(() => evaluateStepLatencySla(runHistory), [runHistory]);
+  const dlqRecords = useMemo(() => dlq.list(), [dlq, dlqVersion]);
 
   return (
     <div className="shell">
@@ -84,6 +112,13 @@ export function App() {
           Run 5-Scenario Eval Suite
         </button>
       </header>
+
+      <ResilienceMetricsBar
+        p95Ms={latencySummary.p95Ms}
+        quotaRemaining={quotaRemaining}
+        dlqCount={dlqRecords.length}
+        circuits={circuitBreaker.snapshot()}
+      />
 
       <div className="grid-2">
         <section className="card">
@@ -216,6 +251,14 @@ export function App() {
           ))}
         </section>
       )}
+
+      <DeadLetterQueuePanel
+        records={dlqRecords}
+        onAcknowledge={(runId) => {
+          dlq.acknowledgeAndRemove(runId);
+          setDlqVersion((v) => v + 1);
+        }}
+      />
     </div>
   );
 }
