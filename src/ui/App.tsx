@@ -11,8 +11,10 @@ import { ToolCircuitBreaker } from '../core/circuitBreaker.ts';
 import { DeadLetterQueue } from '../core/dlqQueue.ts';
 import { evaluateStepLatencySla } from '../core/slaLatencyMonitor.ts';
 import { TenantQuotaStore } from '../core/tenantQuotaStore.ts';
+import { simulateOpsDryRun, type DryRunSimulationResult } from '../core/dryRunSimulator.ts';
 import { ResilienceMetricsBar } from '../components/ResilienceMetricsBar.tsx';
 import { DeadLetterQueuePanel } from '../components/DeadLetterQueuePanel.tsx';
+import { DryRunPreviewCard } from '../components/DryRunPreviewCard.tsx';
 import type { AgentRole, EvalResult, WorkflowRun } from '../core/types.ts';
 
 const PRESET_GOALS = [
@@ -43,6 +45,7 @@ export function App() {
   const [runHistory, setRunHistory] = useState<WorkflowRun[]>([]);
   const [quotaRemaining, setQuotaRemaining] = useState<number>(50);
   const [dlqVersion, setDlqVersion] = useState<number>(0);
+  const [dryRunPreview, setDryRunPreview] = useState<DryRunSimulationResult | null>(null);
   const registry = createDefaultOpsRegistry();
 
   const handleRun = async (approvedStepIds: string[] = []) => {
@@ -144,10 +147,28 @@ export function App() {
             ))}
           </div>
 
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}>
-            <button type="button" className="btn" onClick={() => handleRun([])}>
-              Execute Durable Workflow
-            </button>
+          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginTop: 4 }}>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="button" className="btn" onClick={() => handleRun([])}>
+                Execute Durable Workflow
+              </button>
+              <button
+                type="button"
+                className="btn btn-outline"
+                onClick={() =>
+                  setDryRunPreview(
+                    simulateOpsDryRun({
+                      goal,
+                      actorId: `console-${role}`,
+                      actorRole: role,
+                      registry,
+                    }),
+                  )
+                }
+              >
+                Dry-Run Preview
+              </button>
+            </div>
             <span className="pill">Budget Left: ₹{budgetRemaining.toLocaleString('en-IN')}</span>
           </div>
           {rateNotice && (
@@ -170,6 +191,8 @@ export function App() {
           ))}
         </section>
       </div>
+
+      <DryRunPreviewCard preview={dryRunPreview} />
 
       {activeRun && (
         <section className="card">
