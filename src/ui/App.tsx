@@ -15,6 +15,7 @@ import { simulateOpsDryRun, type DryRunSimulationResult } from '../core/dryRunSi
 import { ResilienceMetricsBar } from '../components/ResilienceMetricsBar.tsx';
 import { DeadLetterQueuePanel } from '../components/DeadLetterQueuePanel.tsx';
 import { DryRunPreviewCard } from '../components/DryRunPreviewCard.tsx';
+import { PolicyMatrixPanel } from '../components/PolicyMatrixPanel.tsx';
 import type { AgentRole, EvalResult, WorkflowRun } from '../core/types.ts';
 
 const PRESET_GOALS = [
@@ -274,6 +275,8 @@ export function App() {
           ))}
         </section>
       )}
+
+      <PolicyMatrixPanel registry={registry} runHistory={runHistory} />
 
       <DeadLetterQueuePanel
         records={dlqRecords}
